@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+package trading.v1;
+
+option go_package = "btester/proto/generated/go/trading/v1;tradingv1";
+
+message Header {
+  string institution_code = 1;
+  string trader_code = 2;
+  int64 send_time_ns = 3;
+  uint32 version = 4;
+  string trace_id = 5;
+}
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  BUY = 1;
+  SELL = 2;
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  REJECTED = 2;
+  CANCELLED = 3;
+}
+
+enum MarketDataEventType {
+  MARKET_DATA_EVENT_TYPE_UNSPECIFIED = 0;
+  TOP_OF_BOOK = 1;
+  TRADE = 2;
+}
+
+message QuoteRequest {
+  Header header = 1;
+  string account_code = 2;
+  string instrument_code = 3;
+  string market = 4;
+  string client_order_id = 5;
+  int64 price = 6;
+  int64 quantity = 7;
+  Side side = 8;
+}
+
+message CancelRequest {
+  Header header = 1;
+  string client_order_id = 2;
+  string original_client_order_id = 3;
+  string instrument_code = 4;
+}
+
+message SubscribeRequest {
+  string institution_code = 1;
+  string trader_code = 2;
+  string request_id = 3;
+  repeated string instrument_codes = 4;
+  bool subscribe_all = 5;
+}
+
+message OrderAck {
+  string institution_code = 1;
+  string client_order_id = 2;
+  string system_order_id = 3;
+  string instrument_code = 4;
+  AckStatus status = 5;
+  string reason = 6;
+  int64 leaves_quantity = 7;
+  uint64 response_sequence = 8;
+}
+
+message CancelAck {
+  string institution_code = 1;
+  string client_order_id = 2;
+  string original_client_order_id = 3;
+  string system_order_id = 4;
+  string instrument_code = 5;
+  AckStatus status = 6;
+  string reason = 7;
+  uint64 response_sequence = 8;
+}
+
+message TradeResponse {
+  string client_order_id = 1;
+  string system_order_id = 2;
+  string instrument_code = 3;
+  int64 price = 4;
+  int64 quantity = 5;
+  int64 leaves_quantity = 6;
+  uint64 trade_sequence = 7;
+}
+
+message MarketDataUpdate {
+  uint32 channel_id = 1;
+  uint64 sequence = 2;
+  string instrument_code = 3;
+  MarketDataEventType event_type = 4;
+  int64 best_bid_price = 5;
+  int64 best_bid_qty = 6;
+  int64 best_ask_price = 7;
+  int64 best_ask_qty = 8;
+  int64 last_trade_price = 9;
+  int64 last_trade_qty = 10;
+}

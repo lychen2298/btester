@@ -1,0 +1,5 @@
+instrument_code,market,tick_size,base_price,weight
+BOND0001,IB,1,100000,100
+BOND0002,IB,1,101000,50
+BOND0003,IB,5,99000,10
+BOND0004,IB,10,102000,5

@@ -1,0 +1,13 @@
+templates:
+  quote:
+    message_type: trading.v1.QuoteRequest
+    format: protojson
+    file: templates/quote_template.json
+  cancel:
+    message_type: trading.v1.CancelRequest
+    format: protojson
+    file: templates/cancel_template.json
+  subscribe:
+    message_type: trading.v1.SubscribeRequest
+    format: protojson
+    file: templates/subscribe_template.json

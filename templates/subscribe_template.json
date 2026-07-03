@@ -1,0 +1,7 @@
+{
+  "institution_code": "ORG_TEMPLATE",
+  "trader_code": "TRADER_TEMPLATE",
+  "request_id": "TEMPLATE_SUB",
+  "instrument_codes": ["BOND0001"],
+  "subscribe_all": false
+}

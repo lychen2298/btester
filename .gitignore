@@ -1,0 +1,8 @@
+release/
+summary*.json
+*.log
+exchange-simulator
+order-agent
+marketdata-agent
+template-tool
+vendor/

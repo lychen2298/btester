@@ -1,0 +1,88 @@
+test:
+  random_seed: 20260629
+  mode: stateful-match
+  messages: 20
+  agent_id: agent-a
+  workers: 1
+
+network:
+  order_entry: 127.0.0.1:19001
+  market_data: 127.0.0.1:19002
+  admin: 127.0.0.1:19090
+
+agents:
+  runtime_mode: correctness
+
+data_sources:
+  participants:
+    type: csv_rows
+    file: data/participants.csv
+    selection: round_robin
+
+  instruments:
+    type: csv_rows
+    file: data/instruments.csv
+    selection: hotspot
+    weight_column: weight
+    hotspot_ratio: 0.25
+    hotspot_traffic_ratio: 0.80
+
+templates:
+  quote:
+    message_type: trading.v1.QuoteRequest
+    format: protojson
+    file: templates/quote_template.json
+    row_contexts:
+      participant:
+        source: participants
+        selection: round_robin
+      instrument:
+        source: instruments
+        selection: hotspot
+    mutations:
+      - field: header.institution_code
+        source: {type: row_column, context: participant, column: institution_code}
+      - field: header.trader_code
+        source: {type: row_column, context: participant, column: trader_code}
+      - field: account_code
+        source: {type: row_column, context: participant, column: account_code}
+      - field: instrument_code
+        source: {type: row_column, context: instrument, column: instrument_code}
+      - field: market
+        source: {type: row_column, context: instrument, column: market}
+      - field: client_order_id
+        source: {type: sequence, prefix: LT, start: 1, width: 12, scope: worker}
+      - field: quantity
+        source: {type: random_int, min: 100, max: 100000, step: 100}
+      - field: price
+        source:
+          type: price_around_base
+          context: instrument
+          base_column: base_price
+          tick_column: tick_size
+          min_tick_offset: -20
+          max_tick_offset: 20
+      - field: side
+        source:
+          type: weighted_enum
+          values: {BUY: 0.5, SELL: 0.5}
+      - field: header.send_time_ns
+        source: {type: timestamp, unit: nanosecond}
+
+  subscribe:
+    message_type: trading.v1.SubscribeRequest
+    format: protojson
+    file: templates/subscribe_template.json
+    row_contexts:
+      participant:
+        source: participants
+        selection: round_robin
+    mutations:
+      - field: institution_code
+        source: {type: row_column, context: participant, column: institution_code}
+      - field: trader_code
+        source: {type: row_column, context: participant, column: trader_code}
+      - field: request_id
+        source: {type: sequence, prefix: SUB, start: 1, width: 8, scope: session}
+      - field: instrument_codes
+        source: {type: instrument_list, source_name: instruments, count: 4, selection: round_robin}

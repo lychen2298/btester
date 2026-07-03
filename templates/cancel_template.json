@@ -1,0 +1,12 @@
+{
+  "header": {
+    "institution_code": "ORG_TEMPLATE",
+    "trader_code": "TRADER_TEMPLATE",
+    "send_time_ns": "0",
+    "version": 1,
+    "trace_id": "template"
+  },
+  "client_order_id": "TEMPLATE_CANCEL",
+  "original_client_order_id": "TEMPLATE_ORIGINAL",
+  "instrument_code": "BOND_TEMPLATE"
+}
