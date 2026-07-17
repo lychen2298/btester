@@ -65,6 +65,7 @@ func LoadManager(root string, specs map[string]config.DataSourceSpec) (*Manager,
 	return m, nil
 }
 
+// NewWorker derives an isolated random stream and sequence namespace for one agent worker.
 func (m *Manager) NewWorker(globalSeed int64, agentID string, workerID int) *Worker {
 	seed := WorkerSeed(globalSeed, agentID, workerID)
 	return &Worker{
@@ -76,6 +77,7 @@ func (m *Manager) NewWorker(globalSeed int64, agentID string, workerID int) *Wor
 	}
 }
 
+// WorkerSeed makes generated traffic reproducible across runs for the same worker identity.
 func WorkerSeed(globalSeed int64, agentID string, workerID int) int64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(fmt.Sprintf("%d:%s:%d", globalSeed, agentID, workerID)))
@@ -124,6 +126,7 @@ func (w *Worker) PickRow(sourceName, selection string) (Row, error) {
 	}
 	switch selection {
 	case "", "round_robin":
+		// Round-robin is guarded by Source.mu because multiple workers may share the source.
 		src.mu.Lock()
 		row := src.Rows[src.next%len(src.Rows)]
 		src.next++
@@ -197,6 +200,7 @@ func pickHotspot(rng *rand.Rand, rows []Row, rank []int, spec config.DataSourceS
 	return rows[rank[hotN+rng.Intn(len(rows)-hotN)]]
 }
 
+// Sequence returns a worker-scoped monotonically increasing id with a stable prefix.
 func (w *Worker) Sequence(name, prefix string, start int64, width int) string {
 	if start == 0 {
 		start = 1
@@ -212,6 +216,7 @@ func (w *Worker) Sequence(name, prefix string, start int64, width int) string {
 	return fmt.Sprintf("%s-%s-%02d-%d", prefix, w.AgentID, w.ID, w.Seq[name])
 }
 
+// RandomInt returns a value in [min, max] aligned to step.
 func (w *Worker) RandomInt(min, max, step int64) int64 {
 	if step <= 0 {
 		step = 1
@@ -223,6 +228,7 @@ func (w *Worker) RandomInt(min, max, step int64) int64 {
 	return min + w.Rand.Int63n(n)*step
 }
 
+// Timestamp returns the current wall-clock timestamp in the requested unit.
 func Timestamp(unit string) int64 {
 	now := time.Now()
 	switch unit {

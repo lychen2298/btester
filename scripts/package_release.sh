@@ -12,7 +12,8 @@ mkdir -p "$OUT/bin"
 go build -o "$OUT/bin/exchange-simulator" ./cmd/exchange-simulator
 go build -o "$OUT/bin/order-agent" ./cmd/order-agent
 go build -o "$OUT/bin/marketdata-agent" ./cmd/marketdata-agent
-go build -o "$OUT/bin/template-tool" ./cmd/template-tool
+go build -o "$OUT/bin/perf-aggregate" ./cmd/perf-aggregate
+go build -o "$OUT/bin/perf-endpoint" ./cmd/perf-endpoint
 
 cp -R controller scenarios templates data proto scripts README.md "$OUT/"
 printf '%s\n' "$VERSION" > "$OUT/VERSION"

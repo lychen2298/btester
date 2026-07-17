@@ -18,6 +18,9 @@ type Registry struct {
 	types *dynamicpb.Types
 }
 
+// NewRegistry registers the built-in trading.v1 descriptor used by this MVP.
+// When replacing the business proto, update tradingFileDescriptor or replace
+// this registry with descriptors produced from the real .proto files.
 func NewRegistry() (*Registry, error) {
 	fd, err := protodesc.NewFile(tradingFileDescriptor(), nil)
 	if err != nil {
@@ -66,7 +69,7 @@ func (r *Registry) Unmarshal(fullName string, payload []byte) (*dynamicpb.Messag
 	return msg, proto.Unmarshal(payload, msg)
 }
 
-func (r *Registry) UnmarshalJSON(fullName string, payload []byte) (*dynamicpb.Message, error) {
+func (r *Registry) DecodeJSON(fullName string, payload []byte) (*dynamicpb.Message, error) {
 	msg, err := r.NewMessage(fullName)
 	if err != nil {
 		return nil, err
@@ -74,7 +77,7 @@ func (r *Registry) UnmarshalJSON(fullName string, payload []byte) (*dynamicpb.Me
 	return msg, protojson.UnmarshalOptions{Resolver: r.types, DiscardUnknown: false}.Unmarshal(payload, msg)
 }
 
-func (r *Registry) UnmarshalText(fullName string, payload []byte) (*dynamicpb.Message, error) {
+func (r *Registry) DecodeText(fullName string, payload []byte) (*dynamicpb.Message, error) {
 	msg, err := r.NewMessage(fullName)
 	if err != nil {
 		return nil, err

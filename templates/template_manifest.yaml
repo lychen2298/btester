@@ -1,13 +1,20 @@
+# 模板清单用于描述模板文件和 Protobuf 消息类型的对应关系。
+# 当前运行主流程直接读取 scenarios/local.yaml 中的 templates 段；
+# 该清单可作为模板资产索引，便于迁移、校验或后续 template-tool 使用。
+
 templates:
   quote:
+    # 报价请求模板。message_type 必须存在于 internal/protocol/schema.go 的 descriptor。
     message_type: trading.v1.QuoteRequest
     format: protojson
     file: templates/quote_template.json
   cancel:
+    # 撤单请求模板。当前 e2e 未发送撤单，但 active_order mutation 已为撤单流预留。
     message_type: trading.v1.CancelRequest
     format: protojson
     file: templates/cancel_template.json
   subscribe:
+    # 行情订阅模板。instrument_codes 是 repeated 字段，由 instrument_list mutation 生成。
     message_type: trading.v1.SubscribeRequest
     format: protojson
     file: templates/subscribe_template.json

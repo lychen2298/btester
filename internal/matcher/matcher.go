@@ -43,13 +43,14 @@ type Book struct {
 	Bids           []*Order
 	Asks           []*Order
 	OrdersByID     map[string]*Order
-	nextSeq         int64
+	nextSeq        int64
 }
 
 func NewBook(instrument string) *Book {
 	return &Book{InstrumentCode: instrument, OrdersByID: map[string]*Order{}}
 }
 
+// Add matches the incoming order against the opposite book, then rests any remaining quantity.
 func (b *Book) Add(o *Order) []Trade {
 	b.nextSeq++
 	o.Seq = b.nextSeq
@@ -70,6 +71,7 @@ func (b *Book) Add(o *Order) []Trade {
 		if o.LeavesQuantity > 0 {
 			b.Bids = append(b.Bids, o)
 			b.OrdersByID[o.ClientOrderID] = o
+			// Buy book priority: higher price first, then lower sequence for FIFO.
 			sort.SliceStable(b.Bids, func(i, j int) bool {
 				if b.Bids[i].Price == b.Bids[j].Price {
 					return b.Bids[i].Seq < b.Bids[j].Seq
@@ -93,6 +95,7 @@ func (b *Book) Add(o *Order) []Trade {
 	if o.LeavesQuantity > 0 {
 		b.Asks = append(b.Asks, o)
 		b.OrdersByID[o.ClientOrderID] = o
+		// Sell book priority: lower price first, then lower sequence for FIFO.
 		sort.SliceStable(b.Asks, func(i, j int) bool {
 			if b.Asks[i].Price == b.Asks[j].Price {
 				return b.Asks[i].Seq < b.Asks[j].Seq

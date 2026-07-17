@@ -24,21 +24,27 @@ const (
 )
 
 type Plan struct {
-	Name        string
-	Spec        config.TemplateSpec
-	Template    *dynamicpb.Message
+	Name string
+	Spec config.TemplateSpec
+	// Template is the parsed base protobuf message. Mutators overwrite selected fields.
+	Template *dynamicpb.Message
+	// Mutators are precompiled field writers derived from YAML mutation specs.
 	Mutators    []FieldMutator
 	MessageType uint16
 }
 
 type GenerationContext struct {
-	Worker      *datasource.Worker
-	Rows        map[string]datasource.Row
+	Worker *datasource.Worker
+	// Rows contains the CSV rows selected for the current message generation.
+	Rows map[string]datasource.Row
+	// ActiveOrder is populated by mutators that choose an existing active order.
 	ActiveOrder *datasource.ActiveOrder
 }
 
 type FieldMutator func(ctx *GenerationContext, msg protoreflect.Message) error
 
+// CompilePlan loads the base template and compiles YAML mutation specs into
+// reusable field-writing functions.
 func CompilePlan(root, name string, spec config.TemplateSpec, reg *protocol.Registry) (*Plan, error) {
 	tpl, err := loadTemplate(root, spec, reg)
 	if err != nil {
@@ -68,14 +74,15 @@ func loadTemplate(root string, spec config.TemplateSpec, reg *protocol.Registry)
 	case "binary":
 		return reg.Unmarshal(spec.MessageType, raw)
 	case "protojson", "json":
-		return reg.UnmarshalJSON(spec.MessageType, raw)
+		return reg.DecodeJSON(spec.MessageType, raw)
 	case "textproto":
-		return reg.UnmarshalText(spec.MessageType, raw)
+		return reg.DecodeText(spec.MessageType, raw)
 	default:
 		return nil, fmt.Errorf("unsupported template format %s", spec.Format)
 	}
 }
 
+// NewContext chooses the row contexts declared by the template spec for one message.
 func (p *Plan) NewContext(w *datasource.Worker) (*GenerationContext, error) {
 	ctx := &GenerationContext{Worker: w, Rows: map[string]datasource.Row{}}
 	for name, rc := range p.Spec.RowContexts {
@@ -88,12 +95,16 @@ func (p *Plan) NewContext(w *datasource.Worker) (*GenerationContext, error) {
 	return ctx, nil
 }
 
+// Generate applies compiled mutators to a template instance and marshals it to protobuf bytes.
 func (p *Plan) Generate(ctx *GenerationContext, mode RuntimeMode) ([]byte, proto.Message, error) {
 	var msg proto.Message
 	switch mode {
 	case Performance:
+		// Performance mode reuses the template object to reduce allocation. It is
+		// suitable for throughput runs where the caller accepts in-place mutation.
 		msg = p.Template
 	default:
+		// Correctness mode isolates every generated message from previous mutations.
 		msg = proto.Clone(p.Template)
 	}
 	pm := msg.ProtoReflect()
@@ -111,6 +122,7 @@ type fieldPath struct {
 	Leaf    protoreflect.FieldDescriptor
 }
 
+// compilePath resolves a dot path such as "header.institution_code" once at plan build time.
 func compilePath(md protoreflect.MessageDescriptor, path string) (fieldPath, error) {
 	parts := strings.Split(path, ".")
 	var parents []protoreflect.FieldDescriptor
@@ -140,6 +152,7 @@ func (fp fieldPath) target(msg protoreflect.Message) protoreflect.Message {
 	return cur
 }
 
+// compileMutator converts one YAML mutation item into a closure that writes the target field.
 func compileMutator(md protoreflect.MessageDescriptor, spec config.MutationSpec) (FieldMutator, error) {
 	fp, err := compilePath(md, spec.Field)
 	if err != nil {
@@ -191,6 +204,7 @@ func compileMutator(md protoreflect.MessageDescriptor, spec config.MutationSpec)
 		var total float64
 		for k, v := range raw {
 			weight := floatValue(v)
+			// Validate enum names at startup so bad scenario files fail before traffic starts.
 			if fp.Leaf.Enum().Values().ByName(protoreflect.Name(k)) == nil {
 				return nil, fmt.Errorf("enum value %s not found on %s", k, fp.Leaf.Enum().FullName())
 			}
@@ -230,6 +244,7 @@ func compileMutator(md protoreflect.MessageDescriptor, spec config.MutationSpec)
 			if err != nil || tick <= 0 {
 				return fmt.Errorf("invalid tick size %q", row[tickCol])
 			}
+			// Prices stay aligned to the instrument tick size by generating an integer tick offset.
 			return setValue(fp.target(msg), fp.Leaf, base+ctx.Worker.RandomInt(minOff, maxOff, 1)*tick)
 		}, nil
 	case "constant":
@@ -270,6 +285,7 @@ func compileMutator(md protoreflect.MessageDescriptor, spec config.MutationSpec)
 	}
 }
 
+// setValue performs protobuf kind-aware conversion before writing a dynamic field.
 func setValue(msg protoreflect.Message, fd protoreflect.FieldDescriptor, raw interface{}) error {
 	if fd.IsList() {
 		return fmt.Errorf("field %s is repeated; use a list mutator", fd.FullName())

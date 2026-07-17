@@ -1,8 +1,10 @@
 release/
 summary*.json
 *.log
-exchange-simulator
-order-agent
-marketdata-agent
-template-tool
+/exchange-simulator
+/order-agent
+/marketdata-agent
+/template-tool
 vendor/
+_tmp/
+.DS_Store

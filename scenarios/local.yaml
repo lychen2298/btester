@@ -1,27 +1,76 @@
+# 本地端到端场景配置。
+# 该文件同时驱动订单 agent、行情订阅 agent 和 e2e runner：
+# - test/network 控制运行规模和连接地址。
+# - data_sources 定义可被模板 mutation 引用的数据集。
+# - templates 定义消息类型、基础模板文件和字段改写规则。
+
 test:
+  # 全局随机种子。相同 seed + agent_id + worker_id 会生成可复现的数据流。
   random_seed: 20260629
+  # 模拟器运行模式：ack-only 仅回确认，stateful-match 启用撮合，fault-injection 启用故障注入。
   mode: stateful-match
-  messages: 20
+  # 订单 agent 发送的 QuoteRequest 数量。
+  messages: 1000
+  # agent 标识，会参与 worker 随机种子和序列号生成。
   agent_id: agent-a
+  # 预留 worker 数。当前 agent 实现使用 worker-0。
   workers: 1
 
 network:
-  order_entry: 127.0.0.1:19001
-  market_data: 127.0.0.1:19002
+  # 订单 HTTP 批量入口。请求和响应 body 都是连续 FrameCodec frame。
+  order_entry: "http://127.0.0.1:19001/v1/quotes:batch"
+  # 行情 HTTP 流入口。POST body 是 SubscribeRequest，响应持续推送行情 frame。
+  market_data: "http://127.0.0.1:19002/v1/marketdata:subscribe"
+  # 模拟器 Admin HTTP 地址，提供 /health、/state、/metrics、/reset。
   admin: 127.0.0.1:19090
 
 agents:
+  # correctness 每次 clone 模板，隔离单条消息；performance 复用模板对象，减少分配。
   runtime_mode: correctness
+
+# 静态 Protobuf 性能引擎配置。target_tps 是所有实例聚合目标，每个实例自动分摊。
+performance:
+  # 预热阶段不计入最终报告。
+  warmup: 10s
+  # 正式采集窗口；生产验收建议至少 120s，耐久测试建议 30m 以上。
+  duration: 60s
+  # 每隔多久输出一次瞬时吞吐日志。
+  report_interval: 1s
+  # 报价发送/ACK 校验和行情接收校验各自的聚合目标。
+  target_tps: 500000
+  # 报价调度比验收目标高 1%，抵消批次边界和调度抖动；报告目标仍为 500000。
+  rate_headroom: 0.01
+  # 当前实例内的独立 HTTP Keep-Alive/流连接和 worker 数。
+  workers: 4
+  # 报价侧每个 HTTP POST body 聚合的 frame 数。
+  batch_messages: 128
+  # 每个报价 worker 保存的采样请求时间环大小。
+  max_inflight: 65536
+  # HTTP 底层连接的 socket 读写 buffer。
+  socket_buffer_bytes: 8388608
+  # 每个连接的用户态读取 buffer。
+  read_buffer_bytes: 262144
+  # 每 100 条 ACK 采集一条往返延迟，降低统计开销。
+  latency_sample_rate: 100
+  # 多实例运行时由 scripts/perf.sh 用环境变量覆盖。
+  instance_id: 0
+  instance_count: 1
+  # true 表示每个行情连接订阅全量；生产环境有行情分片时应设为 false。
+  subscribe_all: true
 
 data_sources:
   participants:
+    # 从 CSV 文件加载参与方、交易员和账户数据。
     type: csv_rows
     file: data/participants.csv
+    # round_robin 按行轮询，便于覆盖所有参与方。
     selection: round_robin
 
   instruments:
+    # 从 CSV 文件加载合约、市场、基准价、tick 和权重。
     type: csv_rows
     file: data/instruments.csv
+    # hotspot 让一部分合约承接大部分流量，用于模拟热点标的。
     selection: hotspot
     weight_column: weight
     hotspot_ratio: 0.25
@@ -29,9 +78,13 @@ data_sources:
 
 templates:
   quote:
+    # 报价请求使用的 Protobuf 全名；必须能在 internal/protocol/schema.go 的动态 descriptor 中找到。
     message_type: trading.v1.QuoteRequest
+    # 模板格式支持 binary、protojson/json、textproto。
     format: protojson
+    # 基础模板文件，mutation 会在此模板副本上覆盖字段。
     file: templates/quote_template.json
+    # 每生成一条 QuoteRequest 前，先为上下文选取 CSV 行。
     row_contexts:
       participant:
         source: participants
@@ -39,21 +92,27 @@ templates:
       instrument:
         source: instruments
         selection: hotspot
+    # mutation 声明字段如何动态生成；field 使用 Protobuf 字段名，支持 header.xxx 这种嵌套路径。
     mutations:
+      # 从 participant CSV 行写入机构、交易员和账户字段。
       - field: header.institution_code
         source: {type: row_column, context: participant, column: institution_code}
       - field: header.trader_code
         source: {type: row_column, context: participant, column: trader_code}
       - field: account_code
         source: {type: row_column, context: participant, column: account_code}
+      # 从 instrument CSV 行写入合约和市场字段。
       - field: instrument_code
         source: {type: row_column, context: instrument, column: instrument_code}
       - field: market
         source: {type: row_column, context: instrument, column: market}
+      # 生成 worker 维度递增的客户端订单号。
       - field: client_order_id
         source: {type: sequence, prefix: LT, start: 1, width: 12, scope: worker}
+      # 生成随机数量，范围闭区间 [100, 100000]，步长 100。
       - field: quantity
         source: {type: random_int, min: 100, max: 100000, step: 100}
+      # 围绕 instrument CSV 中的 base_price，按 tick_size 做随机偏移。
       - field: price
         source:
           type: price_around_base
@@ -62,14 +121,17 @@ templates:
           tick_column: tick_size
           min_tick_offset: -20
           max_tick_offset: 20
+      # 按权重生成买卖方向。枚举名必须存在于 Protobuf 的 Side enum。
       - field: side
         source:
           type: weighted_enum
           values: {BUY: 0.5, SELL: 0.5}
+      # 写入发送时间，单位由 source.unit 指定。
       - field: header.send_time_ns
         source: {type: timestamp, unit: nanosecond}
 
   subscribe:
+    # 行情订阅请求使用的 Protobuf 全名。
     message_type: trading.v1.SubscribeRequest
     format: protojson
     file: templates/subscribe_template.json
@@ -78,11 +140,14 @@ templates:
         source: participants
         selection: round_robin
     mutations:
+      # 订阅方身份来自 participant CSV。
       - field: institution_code
         source: {type: row_column, context: participant, column: institution_code}
       - field: trader_code
         source: {type: row_column, context: participant, column: trader_code}
+      # 生成订阅请求号。
       - field: request_id
         source: {type: sequence, prefix: SUB, start: 1, width: 8, scope: session}
+      # 生成订阅合约列表。instrument_codes 是 repeated string，必须使用 instrument_list。
       - field: instrument_codes
         source: {type: instrument_list, source_name: instruments, count: 4, selection: round_robin}

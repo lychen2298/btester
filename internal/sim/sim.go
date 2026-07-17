@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"io"
 	"log"
 	"math/rand"
-	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -16,6 +16,7 @@ import (
 
 	"btester/internal/matcher"
 	"btester/internal/protocol"
+	"btester/internal/transport"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -31,39 +32,41 @@ type Config struct {
 }
 
 type FaultConfig struct {
-	FixedDelay             time.Duration
-	RandomDelayMin         time.Duration
-	RandomDelayMax         time.Duration
-	RejectRatio            float64
-	DropResponseRatio      float64
-	DuplicateResponseRatio float64
-	MarketDataGapEvery     uint64
+	FixedDelay               time.Duration
+	RandomDelayMin           time.Duration
+	RandomDelayMax           time.Duration
+	RejectRatio              float64
+	DropResponseRatio        float64
+	DuplicateResponseRatio   float64
+	MarketDataGapEvery       uint64
 	MarketDataDuplicateEvery uint64
-	DisconnectAfterMessages uint64
+	DisconnectAfterMessages  uint64
 }
 
+// Exchange owns the in-memory order books, market-data subscriptions, and HTTP servers.
 type Exchange struct {
 	cfg   Config
 	reg   *protocol.Registry
 	codec protocol.Codec
 	rng   *rand.Rand
 
-	mu            sync.Mutex
-	books         map[string]*matcher.Book
-	subs          map[*session]subscription
-	systemSeq     uint64
-	responseSeq   uint64
-	tradeSeq      uint64
-	mdSeq         uint64
-	receivedQuote uint64
-	receivedCancel uint64
+	mu              sync.Mutex
+	books           map[string]*matcher.Book
+	subs            map[*session]subscription
+	systemSeq       uint64
+	responseSeq     uint64
+	tradeSeq        uint64
+	mdSeq           uint64
+	receivedQuote   uint64
+	receivedCancel  uint64
 	generatedTrades uint64
-	publishedMD uint64
+	publishedMD     uint64
 }
 
 type session struct {
-	conn net.Conn
-	mu   sync.Mutex
+	writer io.Writer
+	flush  func()
+	mu     sync.Mutex
 }
 
 type subscription struct {
@@ -73,10 +76,10 @@ type subscription struct {
 
 func New(cfg Config) (*Exchange, error) {
 	if cfg.OrderListen == "" {
-		cfg.OrderListen = "127.0.0.1:19001"
+		cfg.OrderListen = "http://127.0.0.1:19001" + transport.OrderBatchPath
 	}
 	if cfg.MDListen == "" {
-		cfg.MDListen = "127.0.0.1:19002"
+		cfg.MDListen = "http://127.0.0.1:19002" + transport.MarketDataPath
 	}
 	if cfg.AdminListen == "" {
 		cfg.AdminListen = "127.0.0.1:19090"
@@ -94,32 +97,39 @@ func New(cfg Config) (*Exchange, error) {
 	}, nil
 }
 
+// Run starts order-entry, market-data, and admin HTTP services.
 func (e *Exchange) Run(ctx context.Context) error {
-	orderLn, err := net.Listen("tcp", e.cfg.OrderListen)
+	orderAddr, orderPath, err := transport.ServerEndpoint(e.cfg.OrderListen, transport.OrderBatchPath)
 	if err != nil {
 		return err
 	}
-	mdLn, err := net.Listen("tcp", e.cfg.MDListen)
+	mdAddr, mdPath, err := transport.ServerEndpoint(e.cfg.MDListen, transport.MarketDataPath)
 	if err != nil {
-		_ = orderLn.Close()
 		return err
 	}
+	orderMux := http.NewServeMux()
+	orderMux.HandleFunc(orderPath, e.handleOrderHTTP)
+	mdMux := http.NewServeMux()
+	mdMux.HandleFunc(mdPath, e.handleMarketDataHTTP)
+	orderServer := &http.Server{Addr: orderAddr, Handler: orderMux}
+	mdServer := &http.Server{Addr: mdAddr, Handler: mdMux}
 	admin := &http.Server{Addr: e.cfg.AdminListen, Handler: e.routes()}
 	errCh := make(chan error, 3)
-	go acceptLoop(ctx, orderLn, errCh, e.handleOrderConn)
-	go acceptLoop(ctx, mdLn, errCh, e.handleMDConn)
-	go func() {
-		if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-	}()
+	for _, server := range []*http.Server{orderServer, mdServer, admin} {
+		server := server
+		go func() {
+			if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
 	go func() {
 		<-ctx.Done()
-		_ = orderLn.Close()
-		_ = mdLn.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = admin.Shutdown(shutdownCtx)
+		for _, server := range []*http.Server{orderServer, mdServer, admin} {
+			_ = server.Shutdown(shutdownCtx)
+		}
 	}()
 	log.Printf("exchange-simulator order=%s md=%s admin=%s mode=%s", e.cfg.OrderListen, e.cfg.MDListen, e.cfg.AdminListen, e.cfg.Mode)
 	select {
@@ -130,80 +140,83 @@ func (e *Exchange) Run(ctx context.Context) error {
 	}
 }
 
-func acceptLoop(ctx context.Context, ln net.Listener, errCh chan<- error, fn func(net.Conn)) {
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				errCh <- err
-				return
-			}
-		}
-		go fn(conn)
+func (e *Exchange) handleOrderHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
-}
-
-func (e *Exchange) handleOrderConn(conn net.Conn) {
-	defer conn.Close()
+	defer r.Body.Close()
+	var responses bytes.Buffer
 	var seen uint64
 	for {
-		f, err := e.codec.DecodeFrame(conn)
+		f, err := e.codec.DecodeFrame(r.Body)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				log.Printf("order connection closed: %v", err)
+				http.Error(w, "invalid frame batch", http.StatusBadRequest)
+				return
 			}
-			return
+			break
 		}
 		seen++
 		if e.cfg.Fault.DisconnectAfterMessages > 0 && seen >= e.cfg.Fault.DisconnectAfterMessages {
-			return
+			break
 		}
 		switch f.MessageType {
 		case protocol.TypeQuoteRequest:
-			e.handleQuote(conn, f)
+			e.handleQuote(&responses, f)
 		case protocol.TypeCancelRequest:
-			e.handleCancel(conn, f)
+			e.handleCancel(&responses, f)
 		default:
-			log.Printf("unknown order frame type=%d", f.MessageType)
+			http.Error(w, "unknown order frame type", http.StatusBadRequest)
+			return
 		}
 	}
+	w.Header().Set("content-type", transport.FramesContentType)
+	w.Header().Set("content-length", fmt.Sprint(responses.Len()))
+	_, _ = responses.WriteTo(w)
 }
 
-func (e *Exchange) handleMDConn(conn net.Conn) {
-	s := &session{conn: conn}
+func (e *Exchange) handleMarketDataHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	payload, err := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if err != nil {
+		http.Error(w, "read subscription", http.StatusBadRequest)
+		return
+	}
+	msg, err := e.reg.Unmarshal("trading.v1.SubscribeRequest", payload)
+	if err != nil {
+		http.Error(w, "invalid subscription", http.StatusBadRequest)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	s := &session{writer: w, flush: flusher.Flush}
 	defer func() {
 		e.mu.Lock()
 		delete(e.subs, s)
 		e.mu.Unlock()
-		_ = conn.Close()
 	}()
-	for {
-		f, err := e.codec.DecodeFrame(conn)
-		if err != nil {
-			return
-		}
-		if f.MessageType != protocol.TypeSubscribeRequest {
-			continue
-		}
-		msg, err := e.reg.Unmarshal("trading.v1.SubscribeRequest", f.Payload)
-		if err != nil {
-			log.Printf("bad subscribe: %v", err)
-			continue
-		}
-		instruments := map[string]struct{}{}
-		for _, ins := range protocol.RepeatedStrings(msg.ProtoReflect(), "instrument_codes") {
-			instruments[ins] = struct{}{}
-		}
-		e.mu.Lock()
-	e.subs[s] = subscription{all: protocol.FieldBool(msg.ProtoReflect(), "subscribe_all"), instruments: instruments}
-		e.mu.Unlock()
+	instruments := map[string]struct{}{}
+	for _, ins := range protocol.RepeatedStrings(msg.ProtoReflect(), "instrument_codes") {
+		instruments[ins] = struct{}{}
 	}
+	w.Header().Set("content-type", transport.FramesContentType)
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+	e.mu.Lock()
+	e.subs[s] = subscription{all: protocol.FieldBool(msg.ProtoReflect(), "subscribe_all"), instruments: instruments}
+	e.mu.Unlock()
+	<-r.Context().Done()
 }
 
-func (e *Exchange) handleQuote(conn net.Conn, f protocol.Frame) {
+func (e *Exchange) handleQuote(writer io.Writer, f protocol.Frame) {
 	atomic.AddUint64(&e.receivedQuote, 1)
 	msg, err := e.reg.Unmarshal("trading.v1.QuoteRequest", f.Payload)
 	if err != nil {
@@ -227,10 +240,11 @@ func (e *Exchange) handleQuote(conn net.Conn, f protocol.Frame) {
 	_ = protocol.Set(ack, "reason", reason)
 	_ = protocol.Set(ack, "leaves_quantity", order.Quantity)
 	_ = protocol.Set(ack, "response_sequence", atomic.AddUint64(&e.responseSeq, 1))
-	e.send(conn, protocol.TypeOrderAck, ack.Interface())
+	e.send(writer, protocol.TypeOrderAck, ack.Interface())
 	if status != 1 || e.cfg.Mode == "ack-only" {
 		return
 	}
+	// stateful-match mode feeds accepted orders into the per-instrument book.
 	var trades []matcher.Trade
 	var top matcher.Top
 	e.mu.Lock()
@@ -244,13 +258,13 @@ func (e *Exchange) handleQuote(conn net.Conn, f protocol.Frame) {
 	e.mu.Unlock()
 	for _, tr := range trades {
 		atomic.AddUint64(&e.generatedTrades, 1)
-		e.sendTrade(conn, tr, order.InstrumentCode)
+		e.sendTrade(writer, tr, order.InstrumentCode)
 		e.publishMD(order.InstrumentCode, top, tr)
 	}
 	e.publishMD(order.InstrumentCode, top, matcher.Trade{})
 }
 
-func (e *Exchange) handleCancel(conn net.Conn, f protocol.Frame) {
+func (e *Exchange) handleCancel(writer io.Writer, f protocol.Frame) {
 	atomic.AddUint64(&e.receivedCancel, 1)
 	msg, err := e.reg.Unmarshal("trading.v1.CancelRequest", f.Payload)
 	if err != nil {
@@ -286,7 +300,7 @@ func (e *Exchange) handleCancel(conn net.Conn, f protocol.Frame) {
 	_ = protocol.Set(ack, "status", status)
 	_ = protocol.Set(ack, "reason", reason)
 	_ = protocol.Set(ack, "response_sequence", atomic.AddUint64(&e.responseSeq, 1))
-	e.send(conn, protocol.TypeCancelAck, ack.Interface())
+	e.send(writer, protocol.TypeCancelAck, ack.Interface())
 	if status == 3 {
 		e.publishMD(instrument, top, matcher.Trade{})
 	}
@@ -295,13 +309,13 @@ func (e *Exchange) handleCancel(conn net.Conn, f protocol.Frame) {
 func quoteToOrder(msg protoreflect.Message, systemSeq uint64) *matcher.Order {
 	return &matcher.Order{
 		InstitutionCode: protocol.FieldString(msg, "header.institution_code"),
-		TraderCode: protocol.FieldString(msg, "header.trader_code"),
-		ClientOrderID: protocol.FieldString(msg, "client_order_id"),
-		SystemOrderID: fmt.Sprintf("SYS%016d", systemSeq),
-		InstrumentCode: protocol.FieldString(msg, "instrument_code"),
-		Side: matcher.Side(protocol.FieldEnum(msg, "side")),
-		Price: protocol.FieldInt64(msg, "price"),
-		Quantity: protocol.FieldInt64(msg, "quantity"),
+		TraderCode:      protocol.FieldString(msg, "header.trader_code"),
+		ClientOrderID:   protocol.FieldString(msg, "client_order_id"),
+		SystemOrderID:   fmt.Sprintf("SYS%016d", systemSeq),
+		InstrumentCode:  protocol.FieldString(msg, "instrument_code"),
+		Side:            matcher.Side(protocol.FieldEnum(msg, "side")),
+		Price:           protocol.FieldInt64(msg, "price"),
+		Quantity:        protocol.FieldInt64(msg, "quantity"),
 	}
 }
 
@@ -313,7 +327,7 @@ func (e *Exchange) newMsg(name string) protoreflect.Message {
 	return msg.ProtoReflect()
 }
 
-func (e *Exchange) sendTrade(conn net.Conn, tr matcher.Trade, instrument string) {
+func (e *Exchange) sendTrade(writer io.Writer, tr matcher.Trade, instrument string) {
 	for _, id := range []string{tr.BuyOrderID, tr.SellOrderID} {
 		msg := e.newMsg("trading.v1.TradeResponse")
 		_ = protocol.Set(msg, "client_order_id", id)
@@ -321,12 +335,13 @@ func (e *Exchange) sendTrade(conn net.Conn, tr matcher.Trade, instrument string)
 		_ = protocol.Set(msg, "price", tr.Price)
 		_ = protocol.Set(msg, "quantity", tr.Quantity)
 		_ = protocol.Set(msg, "trade_sequence", atomic.AddUint64(&e.tradeSeq, 1))
-		e.send(conn, protocol.TypeTradeResponse, msg.Interface())
+		e.send(writer, protocol.TypeTradeResponse, msg.Interface())
 	}
 }
 
 func (e *Exchange) publishMD(instrument string, top matcher.Top, tr matcher.Trade) {
 	seq := atomic.AddUint64(&e.mdSeq, 1)
+	// Gap injection advances the business sequence without publishing the skipped value.
 	if e.cfg.Fault.MarketDataGapEvery > 0 && seq%e.cfg.Fault.MarketDataGapEvery == 0 {
 		seq = atomic.AddUint64(&e.mdSeq, 1)
 	}
@@ -348,6 +363,7 @@ func (e *Exchange) publishMD(instrument string, top matcher.Top, tr matcher.Trad
 
 	e.mu.Lock()
 	var targets []*session
+	// Copy matching sessions while holding e.mu, then write outside the lock.
 	for s, sub := range e.subs {
 		if sub.all {
 			targets = append(targets, s)
@@ -367,7 +383,7 @@ func (e *Exchange) publishMD(instrument string, top matcher.Top, tr matcher.Trad
 	atomic.AddUint64(&e.publishedMD, uint64(len(targets)))
 }
 
-func (e *Exchange) send(conn net.Conn, typ uint16, msg proto.Message) {
+func (e *Exchange) send(writer io.Writer, typ uint16, msg proto.Message) {
 	if e.cfg.Mode == "fault-injection" && e.rng.Float64() < e.cfg.Fault.DropResponseRatio {
 		return
 	}
@@ -381,9 +397,9 @@ func (e *Exchange) send(conn net.Conn, typ uint16, msg proto.Message) {
 		log.Printf("encode response: %v", err)
 		return
 	}
-	_, _ = conn.Write(frame)
+	_, _ = writer.Write(frame)
 	if e.cfg.Mode == "fault-injection" && e.rng.Float64() < e.cfg.Fault.DuplicateResponseRatio {
-		_, _ = conn.Write(frame)
+		_, _ = writer.Write(frame)
 	}
 }
 
@@ -398,7 +414,10 @@ func (e *Exchange) sendSession(s *session, typ uint16, msg proto.Message) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, _ = s.conn.Write(frame)
+	_, _ = s.writer.Write(frame)
+	if s.flush != nil {
+		s.flush()
+	}
 }
 
 func (e *Exchange) applyDelay() {
@@ -437,12 +456,12 @@ func (e *Exchange) state() map[string]interface{} {
 		activeOrders += len(b.OrdersByID)
 	}
 	return map[string]interface{}{
-		"active_sessions": len(e.subs),
-		"active_orders": activeOrders,
-		"order_books": len(e.books),
-		"received_quotes": atomic.LoadUint64(&e.receivedQuote),
-		"received_cancels": atomic.LoadUint64(&e.receivedCancel),
-		"generated_trades": atomic.LoadUint64(&e.generatedTrades),
+		"active_sessions":      len(e.subs),
+		"active_orders":        activeOrders,
+		"order_books":          len(e.books),
+		"received_quotes":      atomic.LoadUint64(&e.receivedQuote),
+		"received_cancels":     atomic.LoadUint64(&e.receivedCancel),
+		"generated_trades":     atomic.LoadUint64(&e.generatedTrades),
 		"published_marketdata": atomic.LoadUint64(&e.publishedMD),
 	}
 }
